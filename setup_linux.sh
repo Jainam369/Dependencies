@@ -76,6 +76,8 @@ init_conda() {
     return 1
 }
 
+# Disable -u around conda scripts (conda activate references unset env vars)
+set +u
 if ! init_conda; then
     echo "conda not found. Installing Miniconda3 automatically..."
     MINICONDA_INSTALLER="/tmp/Miniconda3-latest-Linux-x86_64.sh"
@@ -95,6 +97,7 @@ if ! init_conda; then
 
     echo "Miniconda3 installed."
 fi
+set -u
 
 echo "Found conda: $(conda --version)"
 
@@ -104,6 +107,7 @@ echo "Found conda: $(conda --version)"
 echo ""
 echo "[3/7] Setting up conda environment '${CONDA_ENV_NAME}' with Python ${PYTHON_VERSION}..."
 
+set +u
 if conda env list | grep -qw "${CONDA_ENV_NAME}"; then
     echo "Conda environment '${CONDA_ENV_NAME}' already exists."
 else
@@ -113,6 +117,7 @@ else
 fi
 
 conda activate "${CONDA_ENV_NAME}"
+set -u
 echo "Activated: $(which python) -> $(python --version)"
 
 # ------------------------------------------
