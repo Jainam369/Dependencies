@@ -136,6 +136,7 @@ pip install \
     jupyter \
     "cobaya>=3.6.1" \
     getdist \
+    anesthetic \
     mpi4py
 
 echo "Python packages & Cobaya installed."
@@ -204,6 +205,47 @@ for like in "${LIKELIHOODS[@]}"; do
         echo "⚠️  Failed to install ${like} (you can retry later with: cobaya-install ${like} -p ${COBAYA_PACKAGES_DIR})"
 done
 
+# ------------------------------------------
+# 8. Install & patch PolyChord (gfortran 14/15 fix)
+# ------------------------------------------
+echo ""
+echo "[8/8] Installing PolyChord and patching Fortran format descriptors..."
+
+cobaya-install polychord -p "${COBAYA_PACKAGES_DIR}" || true
+
+POLYCHORD_DIR="${COBAYA_PACKAGES_DIR}/code/PolyChordLite"
+if [ -d "${POLYCHORD_DIR}" ]; then
+    echo "Patching PolyChordLite Fortran format strings for modern gfortran..."
+    python - "${POLYCHORD_DIR}" <<'PYEOF'
+import pathlib, re, sys
+
+root = pathlib.Path(sys.argv[1])
+patched = 0
+# Fix missing commas in Fortran format strings like: (" <nlike>:    ",3F8.2,"   ("3F8.2 " per slice )")
+pattern = re.compile(r'"(\s*\()"\s*3F8\.2\s*"(\s*per slice\s*\))"')
+
+for path in list(root.rglob("*.f90")) + list(root.rglob("*.F90")) + list(root.rglob("*.f")):
+    text = path.read_text(encoding="utf-8", errors="ignore")
+    new_text, n = pattern.subn(r'"\1",3F8.2,"\2"', text)
+    if n > 0:
+        path.write_text(new_text, encoding="utf-8")
+        print(f"Patched {n} occurrence(s) in {path}")
+        patched += n
+
+if patched == 0:
+    print("No unpatched format strings found (already clean).")
+PYEOF
+
+    echo "Rebuilding pypolychord..."
+    cd "${POLYCHORD_DIR}"
+    make clean 2>/dev/null || true
+    pip install --no-build-isolation --force-reinstall . || \
+        echo "⚠️  pypolychord rebuild failed — check ${POLYCHORD_DIR}"
+    cd "${TARGET_DIR}"
+else
+    echo "⚠️  PolyChordLite directory not found at ${POLYCHORD_DIR}"
+fi
+
 echo ""
 echo "======================================"
 echo " ✅  Setup completed successfully!"
@@ -246,5 +288,6 @@ exec bash --rcfile <(
     echo "echo '   COBAYA_PACKAGES_PATH=${COBAYA_PACKAGES_DIR}'"
     echo "echo ''"
 )
+
 
 
