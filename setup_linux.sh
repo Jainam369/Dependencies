@@ -1,4 +1,3 @@
-
 #!/usr/bin/env bash
 set -euo pipefail
 
@@ -162,15 +161,36 @@ fi
 # 6. Compile CLASS & classy Python wrapper
 # ------------------------------------------
 echo ""
-echo "[6/7] Compiling CLASS (Interacting-DM-DE)..."
+echo "[6/9] Enabling OpenMP (-fopenmp) and compiling CLASS (Interacting-DM-DE)..."
 
 cd "${TARGET_DIR}"
+
+if [ -f "${TARGET_DIR}/Makefile" ]; then
+    python - "${TARGET_DIR}/Makefile" <<'PYEOF'
+import pathlib, re, sys
+
+mf = pathlib.Path(sys.argv[1])
+text = mf.read_text(encoding="utf-8")
+
+# Comment out active -pthread OMPFLAG so it doesn't override -fopenmp
+text = re.sub(r'^(OMPFLAG\s*=\s*-pthread.*)$', r'#\1', text, flags=re.MULTILINE)
+# Uncomment -fopenmp OMPFLAG line
+text, n = re.subn(r'^#\s*(OMPFLAG\s*=.*-fopenmp.*)$', r'\1', text, flags=re.MULTILINE)
+
+if n == 0 and 'OMPFLAG' in text and '-fopenmp' not in text:
+    text = re.sub(r'^#?(OMPFLAG\s*=.*)$', r'OMPFLAG = -fopenmp', text, count=1, flags=re.MULTILINE)
+
+mf.write_text(text, encoding="utf-8")
+print("Updated Makefile to use -fopenmp.")
+PYEOF
+fi
+
 make clean 2>/dev/null || true
 make -j"$(nproc)" class
 make libclass.a 2>/dev/null || true
 
 echo "Building Python wrapper (classy)..."
-pip install --no-build-isolation . 2>/dev/null || \
+pip install --no-build-isolation --force-reinstall . 2>/dev/null || \
     (cd "${TARGET_DIR}/python" && python setup.py install 2>/dev/null) || \
     echo "⚠️  classy wrapper build failed (optional — the CLASS binary still works)"
 
@@ -460,5 +480,6 @@ exec bash --rcfile <(
     echo "echo '   COBAYA_PACKAGES_PATH=${COBAYA_PACKAGES_DIR}'"
     echo "echo ''"
 )
+
 
 
