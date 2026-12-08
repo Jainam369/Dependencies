@@ -26,32 +26,43 @@ echo " Packages  : ${COBAYA_PACKAGES_DIR}"
 echo "======================================"
 
 # ------------------------------------------
-# 1. Install system-level dependencies
+# 1. Install system-level dependencies (EC2/Ubuntu only; skipped on HPC without sudo)
 # ------------------------------------------
 echo ""
-echo "[1/7] Installing system packages..."
+echo "[1/9] Checking system packages..."
 
-sudo apt update -y
+if command -v apt-get &>/dev/null && { [ "$(id -u)" -eq 0 ] || sudo -n true 2>/dev/null; }; then
+    echo "Ubuntu/Debian with sudo detected. Installing system packages..."
+    sudo apt update -y
 
-sudo apt install -y \
-    build-essential \
-    gcc \
-    g++ \
-    gfortran \
-    make \
-    git \
-    cmake \
-    pkg-config \
-    wget \
-    curl \
-    libopenblas-dev \
-    liblapack-dev \
-    libfftw3-dev \
-    libgsl-dev \
-    openmpi-bin \
-    libopenmpi-dev
+    sudo apt install -y \
+        build-essential \
+        gcc \
+        g++ \
+        gfortran \
+        make \
+        git \
+        cmake \
+        pkg-config \
+        wget \
+        curl \
+        libopenblas-dev \
+        liblapack-dev \
+        libfftw3-dev \
+        libgsl-dev \
+        openmpi-bin \
+        libopenmpi-dev
 
-echo "System packages installed."
+    echo "System packages installed."
+else
+    echo "No sudo/apt access detected (HPC mode) — skipping apt."
+    echo "Checking required build tools..."
+    for cmd in gcc g++ gfortran make git; do
+        if ! command -v "${cmd}" &>/dev/null; then
+            echo "⚠️  '${cmd}' not found! On HPC, run 'module load gcc openmpi' (check 'module avail') before running this script."
+        fi
+    done
+fi
 
 # ------------------------------------------
 # 2. Ensure conda is installed & initialized
@@ -124,7 +135,7 @@ echo "Activated: $(which python) -> $(python --version)"
 # 4. Install Python dependencies + Cobaya
 # ------------------------------------------
 echo ""
-echo "[4/7] Installing Python packages & Cobaya in '${CONDA_ENV_NAME}'..."
+echo "[4/9] Installing Python packages & Cobaya in '${CONDA_ENV_NAME}'..."
 
 pip install --upgrade pip setuptools wheel
 
@@ -136,8 +147,17 @@ pip install \
     jupyter \
     "cobaya>=3.6.1" \
     getdist \
-    anesthetic \
-    mpi4py
+    anesthetic
+
+if command -v mpicc &>/dev/null; then
+    echo "System MPI detected ($(which mpicc)). Installing mpi4py via pip..."
+    pip install mpi4py
+else
+    echo "No system mpicc found (HPC without MPI module loaded). Installing openmpi + mpi4py via conda-forge..."
+    set +u
+    conda install -y -c conda-forge openmpi mpi4py
+    set -u
+fi
 
 echo "Python packages & Cobaya installed."
 
@@ -190,9 +210,13 @@ make -j"$(nproc)" class
 make libclass.a 2>/dev/null || true
 
 echo "Building Python wrapper (classy)..."
+cd "${TARGET_DIR}/python"
+rm -rf build
+python setup.py build_ext --inplace --force 2>/dev/null || true
+python setup.py build 2>/dev/null || true
+cd "${TARGET_DIR}"
 pip install --no-build-isolation --force-reinstall . 2>/dev/null || \
-    (cd "${TARGET_DIR}/python" && python setup.py install 2>/dev/null) || \
-    echo "⚠️  classy wrapper build failed (optional — the CLASS binary still works)"
+    echo "⚠️  classy pip install failed (Cobaya can still load from python/build/)"
 
 # ------------------------------------------
 # 7. Download Cobaya likelihoods
@@ -216,7 +240,6 @@ LIKELIHOODS=(
     "planck_2018_lowl.EE"
     "planck_2018_lowl.TT"
     "planck_NPIPE_highl_CamSpec.TTTEEE"
-    "act_dr6_lenslike"
 )
 
 for like in "${LIKELIHOODS[@]}"; do
@@ -225,6 +248,22 @@ for like in "${LIKELIHOODS[@]}"; do
     cobaya-install "${like}" -p "${COBAYA_PACKAGES_DIR}" || \
         echo "⚠️  Failed to install ${like} (you can retry later with: cobaya-install ${like} -p ${COBAYA_PACKAGES_DIR})"
 done
+
+echo ""
+echo "--- Installing act_dr6_lenslike (clone + pip install -e . + cobaya-install) ---"
+ACT_DIR="${COBAYA_PACKAGES_DIR}/code/act_dr6_lenslike"
+mkdir -p "${COBAYA_PACKAGES_DIR}/code"
+if [ -d "${ACT_DIR}/.git" ]; then
+    echo "act_dr6_lenslike already cloned at ${ACT_DIR}. Pulling latest..."
+    git -C "${ACT_DIR}" pull || true
+else
+    git clone https://github.com/ACTCollaboration/act_dr6_lenslike.git "${ACT_DIR}"
+fi
+cd "${ACT_DIR}"
+pip install -e .
+cd "${TARGET_DIR}"
+cobaya-install act_dr6_lenslike -p "${COBAYA_PACKAGES_DIR}" || \
+    echo "⚠️  Failed to install act_dr6_lenslike data (retry: cobaya-install act_dr6_lenslike -p ${COBAYA_PACKAGES_DIR})"
 
 # ------------------------------------------
 # 8. Install & patch PolyChord (gfortran 14/15 fix)
@@ -438,6 +477,39 @@ PYEOF
 
 echo "Created ${YAML_DIR}/coupled_axion_theory.py"
 
+cat > "${YAML_DIR}/submit_axion.slurm" <<SLURMEOF
+#!/bin/bash
+#SBATCH --job-name=coupled_axion
+#SBATCH --partition=medium           # options from sinfo: short (6h), medium (2d), defaultq (3d), long (7d)
+#SBATCH --nodes=1
+#SBATCH --ntasks=16                  # 16 MCMC chains (use 48 for PolyChord)
+#SBATCH --cpus-per-task=3            # 3 OpenMP threads per chain (use 1 for PolyChord)
+#SBATCH --mem=128G                   # out of 512 GB on Pure CPU Compute Node (cn1-cn4)
+#SBATCH --time=48:00:00
+#SBATCH --output=${YAML_DIR}/logs/%x_%j.out
+#SBATCH --error=${YAML_DIR}/logs/%x_%j.err
+
+# Uncomment if your cluster requires loading compiler/MPI modules:
+# module load gcc openmpi
+
+source "\${HOME}/miniconda3/etc/profile.d/conda.sh" 2>/dev/null || \
+    source "\${HOME}/anaconda3/etc/profile.d/conda.sh" 2>/dev/null || \
+    source "\${HOME}/miniforge3/etc/profile.d/conda.sh"
+conda activate ${CONDA_ENV_NAME}
+
+export COBAYA_PACKAGES_PATH=${COBAYA_PACKAGES_DIR}
+export OMP_NUM_THREADS=\${SLURM_CPUS_PER_TASK:-1}
+export OPENBLAS_NUM_THREADS=1
+export MKL_NUM_THREADS=1
+
+mkdir -p ${YAML_DIR}/logs
+cd ${YAML_DIR}
+
+mpirun -np \${SLURM_NTASKS:-16} cobaya-run Coupled_axion.yaml
+SLURMEOF
+
+echo "Created ${YAML_DIR}/submit_axion.slurm"
+
 echo ""
 echo "======================================"
 echo " ✅  Setup completed successfully!"
@@ -480,6 +552,3 @@ exec bash --rcfile <(
     echo "echo '   COBAYA_PACKAGES_PATH=${COBAYA_PACKAGES_DIR}'"
     echo "echo ''"
 )
-
-
-
